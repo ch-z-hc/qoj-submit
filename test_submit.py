@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import runpy
 import unittest
@@ -14,6 +15,10 @@ g = ns['cmd_status'].__globals__
 
 def qrow(sid, user='alice', verdict='Accepted', pid='100'):
     return f'<tr><td><a href="/submission/{sid}">{sid}</a></td><td><a href="/user/profile/{user}">{user}</a></td><td><a href="/contest/12/problem/{pid}">Secret title</a></td><td class="uoj-status">{verdict}</td><td>42ms</td><td>128MB</td></tr>'
+
+
+def cfnav(user='alice'):
+    return f'<div class="lang-chooser"><a href="/profile/{user}">{user}</a></div>'
 
 
 def cfrow(sid, verdict='Wrong answer on test 7'):
@@ -47,8 +52,9 @@ class RegressionTests(unittest.TestCase):
         c = contest(True)
         client = Mock()
         base = c['contest_url']+'/my'
-        client.get.side_effect = [(200, base, '<table>'+cfrow(4)+'</table><a href="/contest/12/my/page/2">2</a>'), (200, base+'/page/2', '<table>'+cfrow(2)+'</table>')]
-        self.assertEqual([r['id'] for r in ns['fetch_all_contest_submissions'](client,c)], ['4','2'])
+        client.get.side_effect = [(200, base, cfnav()+'<table>'+cfrow(4)+'</table><a href="/contest/12/my/page/2">2</a>'), (200, base+'/page/2', cfnav()+'<table>'+cfrow(2)+'</table>')]
+        with patch.dict(g, _read_cf_public_status=Mock(side_effect=OSError('offline'))):
+            self.assertEqual([r['id'] for r in ns['fetch_all_contest_submissions'](client,c)], ['4','2'])
         self.assertEqual(client.get.call_args_list[0].args[0], base)
 
     def test_limit(self):
@@ -111,20 +117,69 @@ class RegressionTests(unittest.TestCase):
             self.assertFalse(ns['is_new_submission_id'](sid,['100']))
         self.assertTrue(ns['is_new_submission_id']('101',['100']))
 
-    def test_cf_timeout_reconciles_new_submission(self):
-        c=contest(True); client=Mock(); client.post_form.side_effect=TimeoutError('lost response')
+    def test_cf_timeout_reconciles_new_submission_in_finish_without_replay(self):
+        c=contest(True)
+        client=Mock()
+        client.post_form.side_effect=TimeoutError('lost response')
+        remember, watch = Mock(), Mock()
         new=[{'id':'101','problem_id':'A'}]
-        remember=Mock()
-        with patch.dict(g,fetch_cf_submission_rows=Mock(return_value=new),remember_submit=remember),contextlib.redirect_stdout(io.StringIO()):
-            ns['_submit_codeforces'](client,Path('unused'),c,'A',c['problems']['A'],'int main(){}','.cpp',None,c['contest_url']+'/submit',c['contest_url']+'/submit','<input name="csrf_token" value="token">',['100'])
+        with patch.dict(g,fetch_cf_submission_rows=Mock(return_value=new),
+                        remember_submit=remember,watch_submission=watch),contextlib.redirect_stdout(io.StringIO()):
+            sid=ns['_submit_codeforces'](client,Path('unused'),c,'A',c['problems']['A'],'int main(){}','.cpp',None,c['contest_url']+'/submit',c['contest_url']+'/submit','<input name="csrf_token" value="token">',['100'])
+            self.assertIsNone(sid)
+            remember.assert_not_called()
+            ns['finish_submission'](client,Path('unused'),c,c['problems']['A'],sid,['100'],SimpleNamespace(no_wait=False,wait=300))
         self.assertEqual(remember.call_args.args[-1],'101')
-        self.assertFalse(client.post_form.call_args.kwargs['fatal'])
+        self.assertEqual(watch.call_args.args[-1],'101')
+        self.assertEqual(client.post_form.call_count,1)
 
-    def test_cf_failure_does_not_claim_old_submission(self):
-        c=contest(True); client=Mock(); client.post_form.return_value=(200,c['contest_url']+'/submit','')
-        with patch.dict(g,wait_for_new_sid=Mock(return_value=None)),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit):
-                ns['_submit_codeforces'](client,Path('unused'),c,'A',c['problems']['A'],'int main(){}','.cpp',None,c['contest_url']+'/submit',c['contest_url']+'/submit','<input name="csrf_token" value="token">',['100'])
+    def test_cf_my_redirect_is_not_confirmation(self):
+        c=contest(True)
+        client=Mock()
+        client.post_form.return_value=(302,c['contest_url']+'/my','')
+        remember, watch, poll = Mock(), Mock(), Mock(return_value=None)
+        out, err=io.StringIO(), io.StringIO()
+        with patch.dict(g,wait_for_new_sid=poll,remember_submit=remember,watch_submission=watch),contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+            sid=ns['_submit_codeforces'](client,Path('unused'),c,'A',c['problems']['A'],'int main(){}','.cpp',None,c['contest_url']+'/submit',c['contest_url']+'/submit','<input name="csrf_token" value="token">',['100'])
+            self.assertIsNone(sid)
+            ns['finish_submission'](client,Path('unused'),c,c['problems']['A'],sid,['100'],SimpleNamespace(no_wait=False,wait=300))
+        self.assertNotIn('已提交',out.getvalue())
+        self.assertIn('尚未确认',out.getvalue()+err.getvalue())
+        self.assertLessEqual(poll.call_args.kwargs['seconds'],12)
+        remember.assert_not_called()
+        watch.assert_not_called()
+        self.assertEqual(client.post_form.call_count,1)
+
+    def test_cf_anonymous_my_is_not_empty_history(self):
+        c=contest(True)
+        c['username']=''
+        client=Mock()
+        client.get.return_value=(200,c['contest_url']+'/my','<table></table>')
+        with self.assertRaisesRegex(OSError,'未确认是当前账号'):
+            ns['fetch_all_contest_submissions'](client,c)
+
+    def test_cf_public_readback_filters_identity_and_shows_points(self):
+        c=contest(True)
+        client=Mock()
+        def entry(sid,user,cid,verdict):
+            return dict(id=sid,contestId=cid,creationTimeSeconds=1700000000,
+                        problem={'index':'A'},author={'members':[{'handle':user}]},
+                        verdict=verdict,points=123.456 if verdict else None)
+        transport=Mock()
+        transport.return_value.__enter__=Mock(return_value=transport)
+        transport.return_value.__exit__=Mock()
+        transport.read.return_value=json.dumps({'status':'OK','result':[
+            entry(101,'ALICE',12,'PARTIAL'),entry(102,'bob',12,'OK'),
+            entry(103,'alice',99,'OK'),entry(100,'alice',12,None)]}).encode()
+        with patch.dict(g,urlopen=transport,_cf_api_last_read=float('-inf')):
+            rows=ns['fetch_cf_submission_rows'](client,c,'A')
+            self.assertEqual([row['id'] for row in rows],['101','100'])
+            self.assertEqual(ns['_row_verdict'](rows[0]),'PC (123.456 points)')
+            self.assertEqual(ns['_row_verdict'](rows[1]),'PENDING')
+            with self.assertRaises(TimeoutError):
+                ns['_read_cf_public_status'](c,timeout=0.1)
+        client.get.assert_not_called()
+        transport.assert_called_once()
 
     def test_contest_alias_not_filename(self):
         self.assertFalse(ns['looks_like_submit_target']('contest'))
@@ -201,8 +256,9 @@ class LatencyTests(unittest.TestCase):
         for func,cf in [('fetch_submission_rows',False),('fetch_cf_submission_rows',True)]:
             with self.subTest(func=func):
                 c=contest(cf);client=Mock()
-                client.get.return_value=(200,c['contest_url']+'/submissions','<table></table>')
-                self.assertEqual(ns[func](client,c,'A' if cf else '100'),[])
+                client.get.return_value=(200,c['contest_url']+('/my' if cf else '/submissions'),(cfnav() if cf else '')+'<table></table>')
+                with patch.dict(g, _read_cf_public_status=Mock(side_effect=OSError('offline'))):
+                    self.assertEqual(ns[func](client,c,'A' if cf else '100'),[])
                 self.assertEqual(client.get.call_count,1)
 
 class TransportTests(unittest.TestCase):

@@ -3973,12 +3973,106 @@ def validate_submission_page(status: int, url: str, page: str) -> None:
         raise OSError("未找到提交列表，无法确认是否存在提交记录")
 
 
+_cf_api_last_read = float("-inf")
+
+
+def _cf_api_target(contest: dict) -> Optional[Tuple[str, str]]:
+    """Only use the public official API for a known handle on a normal contest."""
+    p = urlparse(str(contest.get("contest_url") or ""))
+    cid = re.fullmatch(r"/contest/(\d+)/?", p.path)
+    handle = str(contest.get("username") or "").strip()
+    if (p.scheme != "https" or p.netloc.lower() != "codeforces.com" or not cid
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", handle)):
+        return None
+    return cid.group(1), handle
+
+
+def _read_cf_public_status(contest: dict, start: int = 1, count: int = 50,
+                           timeout: float = 8) -> List[dict]:
+    target = _cf_api_target(contest)
+    if not target:
+        raise OSError("未配置可供查询的 Codeforces 用户名")
+    cid, handle = target
+    global _cf_api_last_read
+    pause = max(0.0, 2.05 - (time.monotonic() - _cf_api_last_read))
+    if timeout <= pause + 0.1:
+        raise TimeoutError("Codeforces API 查询时间不足")
+    if pause:
+        time.sleep(pause)
+    _cf_api_last_read = time.monotonic()
+    url = "https://codeforces.com/api/contest.status?" + urlencode({
+        "contestId": cid, "handle": handle, "from": start, "count": count,
+    })
+    try:
+        with urlopen(url, timeout=timeout - pause) as response:
+            data = json.loads(response.read())
+    except (URLError, OSError, ValueError) as exc:
+        raise OSError(f"Codeforces API 暂不可用: {exc}") from exc
+    if not isinstance(data, dict) or data.get("status") != "OK" or not isinstance(data.get("result"), list):
+        raise OSError("Codeforces API 未返回可核实的提交记录")
+    rows = []
+    for entry in data["result"]:
+        author = [str(p.get("handle") or "").lower()
+                  for p in (entry.get("author") or {}).get("members", [])]
+        problem = entry.get("problem") or {}
+        sid = str(entry.get("id") or "")
+        if (handle.lower() not in author or not sid.isdigit()
+                or str(entry.get("contestId") or problem.get("contestId") or "") != cid):
+            continue
+        code = str(entry.get("verdict") or "PENDING").upper()
+        code = {
+            "OK": "AC", "PARTIAL": "PC", "FAILED": "JE", "CRASHED": "RE",
+            "SECURITY_VIOLATED": "RF", "CHALLENGED": "HACKED",
+            "IDLENESS_LIMIT_EXCEEDED": "TLE", "INPUT_PREPARATION_CRASHED": "JE",
+        }.get(code, code)
+        clock = entry.get("creationTimeSeconds")
+        points = entry.get("points")
+        letter = str(problem.get("index") or "").upper()
+        rows.append({
+            "id": sid, "problem": letter, "problem_id": letter, "contest_id": cid,
+            "submitter": handle, "status": code,
+            "points": points if isinstance(points, (int, float)) and not isinstance(points, bool) else None,
+            "submit_ts": clock, "submit_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock))
+            if isinstance(clock, (int, float)) and 0 < clock < 4102444800 else "",
+            "url_path": "/submission/" + sid, "cells": [],
+        })
+    return rows
+
+
+def _validate_cf_identity(contest: dict, url: str, page: str) -> None:
+    observed = extract_cf_handle(page)
+    expected = str(contest.get("username") or "").strip()
+    if not observed or (expected and observed.lower() != expected.lower()):
+        raise OSError("Codeforces 页面未确认是当前账号，不能把结果当成无提交。"
+                      " 请用 status --handle 用户名查询公开记录，或用浏览器打开我的提交。")
+
+
+def _row_verdict(row: dict) -> str:
+    status = short_verdict(row["status"])
+    points = row.get("points")
+    if points is not None:
+        return f"{status} ({points:.10g} points)"
+    return status
+
+
 def fetch_all_contest_submissions(client: Client, contest: dict, limit: int = 0) -> List[dict]:
     cf = is_codeforces(contest.get("site") or "")
     base = str(contest["contest_url"]).rstrip("/") + ("/my" if cf else "/submissions")
     username = str(contest.get("username") or "")
     if not cf and not username:
         raise OSError("无法确定当前账号，请运行 ./submit login")
+    if cf and _cf_api_target(contest):
+        rows, start = [], 1
+        try:
+            while True:
+                size = min(100, limit - len(rows)) if limit else 100
+                new = _read_cf_public_status(contest, start=start, count=size)
+                rows.extend(row for row in new if _submission_row_matches(row, contest))
+                if len(new) < size or (limit and len(rows) >= limit):
+                    return rows
+                start += len(new)
+        except (TimeoutError, OSError):
+            pass
     first = base if cf else base + "?" + urlencode({"submitter": username})
     queue, visited, seen, rows = [first], set(), set(), []
     parser = parse_cf_submission_rows if cf else parse_submission_rows
@@ -3989,6 +4083,8 @@ def fetch_all_contest_submissions(client: Client, contest: dict, limit: int = 0)
         visited.add(url)
         status, final, page = client.get(url, retries=1, fatal=False)
         validate_submission_page(status, final, page)
+        if cf:
+            _validate_cf_identity(contest, final, page)
         for row in parser(page):
             if not _submission_row_matches(row, contest):
                 continue
@@ -4022,7 +4118,10 @@ def cmd_status(args: argparse.Namespace) -> None:
     cfg = load_global()
     _, contest = require_contest()
     contest = dict(contest)
-    contest["username"] = get_account(cfg, contest.get("site") or "").get("username") or contest.get("username") or ""
+    handle = getattr(args, "handle", None)
+    if handle and not is_codeforces(contest.get("site") or ""):
+        die("--handle 仅用于 Codeforces 公开记录查询")
+    contest["username"] = handle or get_account(cfg, contest.get("site") or "").get("username") or contest.get("username") or ""
     client = make_client(cfg, contest, debug=args.debug)
     try:
         rows = fetch_all_contest_submissions(client, contest, args.limit)
@@ -4035,7 +4134,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     labels = {str(item["id"]): letter for letter, item in contest.get("problems", {}).items()}
     for row in rows:
         label = labels.get(str(row.get("problem_id")), row.get("problem_id") or "?")
-        verdict = short_verdict(row["status"])
+        verdict = _row_verdict(row)
         submitted = row.get("submit_time") or "-"
         print(f"{row['id']:<12} {label:<8} {verdict_color(f'{verdict:<12}')} {submitted}")
 
@@ -4221,16 +4320,24 @@ def fetch_cf_submission_rows(
     fallback: bool = True,
 ) -> List[dict]:
     contest_url = str(contest.get("contest_url") or "").rstrip("/")
-    handle = contest.get("username") or ""
-    urls = [contest_url + "/my"]
-    if fallback and handle:
-        urls.append(contest_url + "/status?" + urlencode({"handle": handle}))
+    deadline = time.monotonic() + timeout
     last_err: Optional[BaseException] = None
     want = str(problem_id or "").upper()
-    for url in urls:
+    if _cf_api_target(contest):
         try:
-            status, final, page = client.get(url, timeout=timeout, retries=retries, fatal=False)
+            rows = _read_cf_public_status(contest, timeout=min(6.0, timeout))
+            return [r for r in rows if not want or r["problem_id"] == want]
+        except (TimeoutError, OSError) as exc:
+            last_err = exc
+    # The public /status page is not an authoritative "my submissions" fallback.
+    for url in [contest_url + "/my"]:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("读取 Codeforces 提交记录超时")
+            status, final, page = client.get(url, timeout=remaining, retries=retries, fatal=False)
             validate_submission_page(status, final, page)
+            _validate_cf_identity(contest, final, page)
         except (TimeoutError, OSError) as exc:
             last_err = exc
             continue
@@ -4458,15 +4565,15 @@ def _submit_codeforces(
         die(f"提交被拒绝: {err}")
     if "/enter" in (resp_url or ""):
         die("提交时登录已失效，请 python3 submit login cf")
-    ok_submit = False
-    if status in (301, 302, 303) and "/my" in (resp_url or ""):
-        ok_submit = True
-    if status == 200 and "/my" in (resp_url or ""):
-        ok_submit = True
-    if "submitted successfully" in (resp or "").lower():
-        ok_submit = True
+    if status and status not in (200, 301, 302, 303):
+        die(f"Codeforces 返回 HTTP {status}，未确认新增记录。请先 status 核对，不要重复提交。")
     sid = ""
-    rows = parse_cf_submission_rows(resp)
+    # A redirect (including HTTP 200 on /my) is not proof a submission was created.
+    try:
+        _validate_cf_identity(contest, resp_url, resp)
+        rows = parse_cf_submission_rows(resp)
+    except OSError:
+        rows = []
     want = str(letter or "").upper()
     if want:
         rows = [r for r in rows if str(r.get("problem_id") or "").upper() == want]
@@ -4474,20 +4581,12 @@ def _submit_codeforces(
         if is_new_submission_id(row["id"], before):
             sid = row["id"]
             break
-    if not sid and not ok_submit:
-        sid = wait_for_new_sid(client, contest, letter, before, seconds=20)
     board = str(contest["contest_url"]).rstrip("/") + "/my"
-    if not ok_submit and not sid:
-        die(
-            "没有确认提交成功。\n"
-            f"HTTP {status}  {resp_url}\n"
-            f"请先 python3 submit status 或打开 {board}"
-        )
     if sid:
         remember_submit(contest_path, contest, str(problem.get("id") or letter), sid)
-        ok(f"已提交 #{sid}  {letter}")
+        ok(f"已确认新增提交 #{sid}  {letter}")
     else:
-        ok(f"已提交 {letter}")
+        warn("请求已尝试发送，但尚未确认新增提交记录。不要重复提交。")
     info(f"评测结果见 {board}")
     return sid or None
 
@@ -4724,18 +4823,24 @@ def finish_submission(client, contest_path, contest, problem, sid, before, args)
     if getattr(args, "no_wait", False):
         return
     deadline = time.monotonic() + getattr(args, "wait", 300)
+    cf = is_codeforces(contest.get("site") or "")
     try:
         if not sid:
+            seconds = max(0, deadline - time.monotonic())
             sid = wait_for_new_sid(client, contest, str(problem["id"]), before,
-                                   seconds=max(0, deadline - time.monotonic()))
+                                   seconds=min(12, seconds) if cf else seconds)
             if sid:
                 remember_submit(contest_path, contest, str(problem["id"]), sid)
+                if cf:
+                    ok(f"已确认新增提交 #{sid}  {problem['id']}")
         if not sid:
-            warn("提交已接收，但未能确定本次提交 ID；请先 status 核对，再用 watch <ID> 跟踪")
+            warn("未能确认本次提交 ID；请先 status 核对，再用 watch <ID> 跟踪，不要重复提交" if cf
+                 else "提交已接收，但未能确定本次提交 ID；请先 status 核对，再用 watch <ID> 跟踪")
             return
         watch_submission(client, contest, sid, timeout=max(0, deadline - time.monotonic()))
     except KeyboardInterrupt:
-        warn("已停止等待，提交仍在服务器评测；可用 status 查看")
+        warn("已停止等待；可用 status 核对服务器记录" if cf
+             else "已停止等待，提交仍在服务器评测；可用 status 查看")
 
 
 def fetch_submission_verdict(client, contest, sid, timeout=10):
@@ -4746,7 +4851,7 @@ def fetch_submission_verdict(client, contest, sid, timeout=10):
     rows = fetch(client, contest, timeout=timeout, retries=0, **kwargs)
     for row in rows:
         if row["id"] == sid:
-            return short_verdict(row["status"])
+            return _row_verdict(row)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return "UNKNOWN"
@@ -4781,7 +4886,7 @@ def watch_submission(client, contest: dict, sid: str, timeout: float = 300) -> b
             if verdict != last:
                 print(f"#{sid}  {verdict_color(verdict)}", flush=True)
                 last = verdict
-            if verdict in final:
+            if verdict.split(" ", 1)[0] in final:
                 return True
         except (TimeoutError, OSError):
             if not failed:
@@ -4800,7 +4905,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
     cfg = load_global()
     _, contest = require_contest()
     contest = dict(contest)
-    contest["username"] = get_account(cfg, contest.get("site") or "").get("username") or contest.get("username") or ""
+    handle = getattr(args, "handle", None)
+    if handle and not is_codeforces(contest.get("site") or ""):
+        die("--handle 仅用于 Codeforces 公开记录查询")
+    contest["username"] = handle or get_account(cfg, contest.get("site") or "").get("username") or contest.get("username") or ""
     client = make_client(cfg, contest, debug=args.debug)
     try:
         watch_submission(client, contest, str(args.id).lstrip("#"), timeout=args.wait)
@@ -4857,9 +4965,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     ps = sub.add_parser("status", help="自己在本场的全部提交：ID、题号、状态、提交时间")
     ps.add_argument("-n", "--limit", type=int, default=0, help="最多显示多少条，默认 0 表示全部")
+    ps.add_argument("--handle", help="Codeforces 公开记录的用户名（不用于登录）")
 
     pw = sub.add_parser("watch", help="跟踪一次提交")
     pw.add_argument("id", help="提交号")
+    pw.add_argument("--handle", help="Codeforces 公开记录的用户名（不用于登录）")
     pw.add_argument("--wait", type=int, default=300)
 
     return p
